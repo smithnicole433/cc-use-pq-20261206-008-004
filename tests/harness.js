@@ -21,7 +21,7 @@ export function expectError(promise, status, code) {
   });
 }
 
-export async function fixture(t, { leaseMilliseconds = 15_000 } = {}) {
+export async function fixture(t, { leaseMilliseconds = 15_000, handoverMilliseconds = 3_600_000 } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'gallery-relay-'));
   const location = join(root, 'relay.sqlite');
   const secret = randomBytes(32).toString('base64url');
@@ -31,7 +31,7 @@ export async function fixture(t, { leaseMilliseconds = 15_000 } = {}) {
   let running;
   const start = async () => {
     running = await startRelay({
-      location, secret, leaseMilliseconds, clock: () => now,
+      location, secret, leaseMilliseconds, handoverMilliseconds, clock: () => now,
       onUnexpected: error => unexpected.push(error)
     });
   };
@@ -105,12 +105,23 @@ export async function fixture(t, { leaseMilliseconds = 15_000 } = {}) {
   };
   const claim = (screen, exhibit = 'garden') => request(screen.name, 'offers/' + exhibit, 'POST');
   const state = (screen, exhibit = 'garden') => request(screen.name, 'screens/' + exhibit);
+  const registerBooth = (booth, terminal, { venue = 'north', exhibit = 'garden' } = {}) =>
+    request('admin', 'booths', 'POST', { booth, venue, exhibit, terminal: terminal.name ?? terminal });
+  const arrange = (booth, incoming, manifest, extra = {}) =>
+    request('keeper', 'swaps', 'POST', {
+      booth, incoming: incoming.name ?? incoming, manifest: manifest.digest ?? manifest, ...extra
+    });
+  const swapView = swap => request('keeper', 'swaps/' + swap);
+  const confirm = swap => request('keeper', 'swaps/' + swap + '/confirm', 'POST');
+  const cancel = (swap, reason = 'Handover called off') =>
+    request('keeper', 'swaps/' + swap + '/cancel', 'POST', { reason });
   const agent = (screen, trusted = [studio], transport = client(screen.name)) => terminalAgent({
     terminal: screen.name, keyId: screen.keyId, privateKey: screen.privateKey,
     trustedKeys: new Map(trusted.map(key => [key.keyId, key.publicKey])),
     root: join(root, screen.name), client: transport, clock: () => now
   });
   const replay = (screen, envelope) => request(screen.name, 'receipts', 'POST', envelope);
+  const declare = (screen, envelope) => request(screen.name, 'swap-readiness', 'POST', envelope);
   const audit = async () => {
     const result = [];
     let after = 0;
@@ -123,7 +134,8 @@ export async function fixture(t, { leaseMilliseconds = 15_000 } = {}) {
   };
   return {
     location, root, tokens, secret, request, client, content, operator, channel, curator,
-    enroll, studio, draft, review, promote, withdraw, release, claim, state, agent, replay, audit,
+    enroll, studio, draft, review, promote, withdraw, release, claim, state, agent, replay, declare,
+    audit, registerBooth, arrange, swapView, confirm, cancel,
     advance: delta => { now += delta; },
     address: () => running.address,
     stop: () => running.close(),

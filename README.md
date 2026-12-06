@@ -8,7 +8,7 @@ Gallery Relay 向公共展馆的在线终端分发获批的展陈素材。策展
 
 启动前为 `GALLERY_ADMIN_TOKEN` 设置本地随机生成的凭据，至少 32 个 base64url 字符。重新打开该数据库时须提供同一凭据。执行 `npm start` 启动。可以通过 `GALLERY_DB` 和 `GALLERY_PORT` 设置 SQLite 路径和端口，默认值为 `gallery.sqlite` 和 8080。服务在 127.0.0.1 监听。若终端在另一台主机上，使用 HTTPS 反向代理接入，并保留方法、Range、If-Match 和服务的缓存控制响应头。SQLite 数据库、WAL 文件及凭据目录应只有对应的服务账号可访问。备份时使用与 SQLite 一致的备份方式。
 
-`GALLERY_LEASE_MS` 用于设置租约有效期，范围是 1,000 至 900,000 毫秒，默认 120,000 毫秒。接口时刻采用 Unix 毫秒。终端与服务的时钟误差应小于预期传输窗口。服务使用自身时钟裁定有效期，终端在开始安装时也会检查本地时钟。
+`GALLERY_LEASE_MS` 用于设置租约有效期，范围是 1,000 至 900,000 毫秒，默认 120,000 毫秒。`GALLERY_HANDOVER_MS` 设置换机交接的默认现场确认窗口，范围是 60,000 至 86,400,000 毫秒，默认 3,600,000 毫秒；安排交接时也可逐笔给出 `confirmBy` 覆盖。接口时刻采用 Unix 毫秒。终端与服务的时钟误差应小于预期传输窗口。服务使用自身时钟裁定有效期，终端在开始安装时也会检查本地时钟。
 
 ## 馆方角色和操作
 
@@ -21,6 +21,12 @@ Gallery Relay 向公共展馆的在线终端分发获批的展陈素材。策展
 | 管理员 | `POST /v1/channels` | `venue` 和 `exhibit` |
 | 管理员 | `POST /v1/keys` | `curator`、`keyId` 和 `publicKey`。公钥使用 base64url 编码的 Ed25519 SPKI DER |
 | 管理员 | `POST /v1/terminals` | `terminal`、`venue`、`keyId`、`publicKey`、`formats`、字节容量 `capacity` |
+| 管理员 | `POST /v1/booths` | 为固定展位登记 `booth`、`venue`、`exhibit` 与初始授权终端。同一通道只能有一个展位 |
+| 管理员、监管员、审计员 | `GET /v1/booths`、`GET /v1/booths/{booth}` | 查看展位授权终端、停播死线与活跃交接（可按 `venue` 过滤） |
+| 管理员、监管员 | `POST /v1/swaps` | 安排换机：`booth`、备用机 `incoming`、钉住的 `manifest`，可选 `confirmBy` |
+| 管理员、监管员 | `POST /v1/swaps/{swap}/confirm`、`POST /v1/swaps/{swap}/cancel` | 现场确认交接，或附 `reason` 取消 |
+| 管理员、监管员、审计员 | `GET /v1/swaps`、`GET /v1/swaps/{swap}` | 核对交接状态、两台机器的准备记录、`canConfirm` 与阻断原因（可按 `venue` 过滤） |
+| 终端 | `POST /v1/swap-readiness` | 备用机用设备密钥提交换机准备声明（签名域 `ready`） |
 | 管理员 | `POST /v1/principals/{name}/suspend` | `reason`。永久停用该凭据 |
 | 策展员 | `PUT /v1/artifacts/{digest}` | 原始字节，类型为 application/octet-stream。摘要采用小写十六进制 SHA-256 |
 | 策展员 | `POST /v1/manifests` | 带 `body` 与 `signature` 的签名信封 |
@@ -54,8 +60,27 @@ Gallery Relay 向公共展馆的在线终端分发获批的展陈素材。策展
 
 使用同一配置和 `playback` 动作获取可放映目录。播放器在开播前和播出期间查询状态，授权终止或无法读取状态时停播。目录内的 `manifest.json` 给出逻辑槽位，媒体文件以摘要命名。解码和展示由播放器完成。
 
+## 固定展位换机交接
+
+展位绑定一条分馆通道（`venue` 与 `exhibit`），任何时刻只持有一个可用放映授权（`authorizedTerminal`）。换机围绕一笔交接单（swap）进行，状态为 `arranged`、`confirmed`、`cancelled` 或 `expired`；同一展位同时只允许一笔 `arranged` 交接。
+
+1. 管理员登记展位并指定当前授权的旧机。管理员或监管员调用 `POST /v1/swaps` 安排交接，钉住当前通道正在发布的展包摘要与世代，并设定有界现场确认死线 `confirmBy`。安排时校验备用机与旧机同属一个分馆、格式与容量兼容。旧机在死线前继续放映，`playableUntil` 即其停播死线。
+2. 备用机走正常取件路径：`POST /v1/offers/{exhibit}` 取得自己的租约，分段下载并核验字节，用自己的设备密钥提交 `POST /v1/receipts`。两台机器各自保留原设备身份与密钥，安装与历史回执始终归到实际签名的终端。
+3. 备用机随后提交 `POST /v1/swap-readiness`。准备声明的签名域为 `ready`，正文包含 `schema: 1`、`swap`、`terminal`、`keyId`、`lease`、`manifest`、`epoch` 与槽位清单。服务核验设备签名、租约归属、世代与完整槽位，并要求该租约已有对应安装回执。交接生效前，备用机的放映状态始终是 `blocked/handover_pending`，它不能取得展位放映权。
+4. 值班人员通过 `GET /v1/swaps/{swap}` 核对是哪一笔换机、哪个版本（摘要与世代）以及哪台机器已准备好。视图的 `canConfirm` 与 `blockReason` 明确答复能否切换；`outgoingPlayableUntil` 给出旧机何时必须停播，`readiness` 逐台列出准备结果。
+5. 现场确认调用 `POST /v1/swaps/{swap}/confirm`。服务在同一事务内把展位授权切到备用机、清空停播死线，并把旧机对该展品仍开放的租约全部标记为 `handover_confirmed`。备用机随即能用已核验的内容放映；旧机即使重新连上，其旧租约或既有放映结果都无法重新占用展位，状态为 `blocked/booth_not_authorized`。故障期间允许短暂空窗。
+
+交接的有界窗口与故障语义：
+
+- 窗口结束仍未确认时，旧机被门控为 `blocked/handover_window_closed`，交接单在下次访问时转为 `expired`，此后可重新安排一笔新交接。
+- 预装期间钉住的展包被撤回或签发密钥被停用，`blockReason` 为 `manifest_withdrawn` 或 `exhibit_key_distrusted`；通道改发新版本时为 `swap_manifest_superseded`。这些情况下确认与迟来的准备声明都会被拒绝，已取消的交接或已撤回的版本不能靠补报重新启用。通道无可用版本时终端领取会收到 `CHANNEL_EMPTY`，即没有机器能继续准备该展包。
+- 取消交接会恢复旧机无死线的授权，备用机仍保留其安装记录但不持有任何展位授权。
+- 准备声明重传同一正文时返回原记录并标注 `repeated`；针对已关闭交接或不同正文的提交会被拒绝。
+
+`node terminal.js path/to/config.json prepare garden {swap}` 复用安装与缓存逻辑完成下载、回执和准备声明；随后仍用 `playback` 查询放映许可。
+
 ## 审计与故障处理
 
 服务分别保存审批、通道、租约和回执数据，并为有实质影响的操作生成带序号的串联审计记录。审计分页使用 `after` 和 `limit`，单页最多 100 条。服务启动时验证已有记录链。定期将末尾摘要和序号保存到独立受保护的介质，可作为后续核对的信任据点。数据库仍须按馆方规则备份及保护。
 
-收到 409 时先检查业务状态，例如发布世代过时、缺少审批或设备容量不足。发布应从最新的通道状态重试。传输返回 410 表示原授权结束，应申请新租约并核对新旧展包。返回 412 表示请求钉住的摘要与获配槽位不符。返回 503 时根据响应的 `error` 字段区分暂时忙碌和素材完整性问题。
+收到 409 时先检查业务状态，例如发布世代过时、缺少审批或设备容量不足。发布应从最新的通道状态重试。传输返回 410 表示原授权结束，应申请新租约并核对新旧展包。返回 412 表示请求钉住的摘要与获配槽位不符。返回 503 时根据响应的 `error` 字段区分暂时忙碌和素材完整性问题。换机相关的 409 还包括 `SWAP_ALREADY_ARRANGED`、`SWAP_NOT_ARRANGED`、`HANDOVER_WINDOW_CLOSED`、`INCOMING_NOT_READY`、`SWAP_MANIFEST_SUPERSEDED`、`MANIFEST_UNTRUSTED` 与 `SWAP_DEVICE_MISMATCH`，值班人员应依据 `GET /v1/swaps/{swap}` 的 `blockReason` 决定下一步。

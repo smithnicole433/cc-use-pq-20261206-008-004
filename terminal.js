@@ -8,8 +8,10 @@ import { newPublicKey } from './lib/trust/signatures.js';
 
 async function main() {
   const [configFile, action, exhibit, ...extra] = process.argv.slice(2);
-  ensure(configFile && exhibit && extra.length === 0, 400, 'EXPECTED_CONFIG_ACTION_EXHIBIT');
-  oneOf(action, ['install', 'playback'], 'action');
+  ensure(configFile && exhibit, 400, 'EXPECTED_CONFIG_ACTION_EXHIBIT');
+  oneOf(action, ['install', 'playback', 'prepare'], 'action');
+  const swap = action === 'prepare' ? extra[0] : undefined;
+  ensure(extra.length === (action === 'prepare' ? 1 : 0), 400, 'EXPECTED_CONFIG_ACTION_EXHIBIT');
   const config = JSON.parse(await readFile(configFile, 'utf8'));
   fields(config, ['address', 'terminal', 'keyId', 'privateKeyPath', 'root', 'trustedKeys']);
   ensure(config.trustedKeys && typeof config.trustedKeys === 'object' &&
@@ -32,7 +34,10 @@ async function main() {
     root: resolve(base, config.root),
     trustedKeys
   });
-  console.log(JSON.stringify(await agent[action](exhibit), null, 2));
+  const result = action === 'prepare'
+    ? await agent.prepare(exhibit, swap)
+    : await agent[action](exhibit);
+  console.log(JSON.stringify(result, null, 2));
 }
 
 main().catch(error => {
